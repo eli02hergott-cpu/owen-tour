@@ -897,18 +897,26 @@ try { Object.assign(pick, JSON.parse(localStorage.getItem("house-tour-picks-" + 
 const savePicks = () => { try { localStorage.setItem("house-tour-picks-" + location.pathname, JSON.stringify(pick)); } catch (e) {} };
 const cur = (sid) => pick[sid] ?? SEL.slots[sid].default;
 const optOf = (sid, i) => SEL.slots[sid].options.find((o) => o.i === i) || SEL.slots[sid].options[0];
-const imgs = {};
-const img = (src) => imgs[src] || (imgs[src] = new Promise((ok, bad) => { const im = new Image(); im.onload = () => ok(im); im.onerror = bad; im.src = src; }));
+// Let the browser cache source files without pinning every decoded option in the page.
+const img = (src) => new Promise((ok, bad) => { const im = new Image(); im.onload = () => ok(im); im.onerror = bad; im.src = src; });
 const urls = {};
-async function panoFor(pid) {                       // the room's panorama with the chosen finishes laid over it
-  const layers = (SEL.rooms[pid] || []).filter((L) => cur(L.slot) !== SEL.slots[L.slot].default && L.opts[String(cur(L.slot))]);
-  if (!layers.length) return `p/${pid}-4k.jpg`;
+function finishes(pid) {
+  return SEL.rooms[pid].flatMap((L) => {
+    const choice = cur(L.slot), src = L.opts[String(choice)];
+    return choice !== SEL.slots[L.slot].default && src ? [{ src, box: L.box }] : [];
+  });
+}
+async function composite(pid, layers) {
   const c = document.createElement("canvas"); c.width = SEL.W; c.height = SEL.H; const g = c.getContext("2d");
-  g.drawImage(await img(`p/${pid}-4k.jpg`), 0, 0, SEL.W, SEL.H);
-  for (const L of layers) { const [x0, y0, x1, y1] = L.box; g.drawImage(await img(L.opts[String(cur(L.slot))]), x0, y0, x1 - x0, y1 - y0); }
-  const blob = await new Promise((ok) => c.toBlob(ok, "image/jpeg", 0.9));
-  if (urls[pid]) URL.revokeObjectURL(urls[pid]);
-  return (urls[pid] = URL.createObjectURL(blob));
+  try {
+    g.drawImage(await img(`p/${pid}-4k.jpg`), 0, 0, SEL.W, SEL.H);
+    for (const L of layers) { const [x0, y0, x1, y1] = L.box; g.drawImage(await img(L.src), x0, y0, x1 - x0, y1 - y0); }
+    const blob = await new Promise((ok) => c.toBlob(ok, "image/jpeg", 0.9));
+    if (!blob) throw new Error("Panorama encoding failed");
+    return blob;
+  } finally {
+    c.width = 0;
+  }
 }
 $("#tNote").textContent = `${data.unit} · unfurnished · standard finishes shown`;
 const byId = Object.fromEntries(data.nodes.map((n) => [n.id, n]));
@@ -927,13 +935,40 @@ const viewer = new Viewer({
 const tour = viewer.getPlugin(VirtualTourPlugin);
 const SELROOMS = Object.keys(SEL.rooms).filter((r) => byId[r]);
 let curNode = data.start;
-async function refresh() {                          // re-lay the finishes: this room first (it reloads), then the others quietly
-  for (const pid of [curNode, ...SELROOMS.filter((r) => r !== curNode)]) {
-    if (!SEL.rooms[pid]) continue;
-    if (pid === curNode) $("#bBusy").textContent = "Updating the room…";
-    const url = await panoFor(pid);
-    tour.updateNode({ id: pid, panorama: url });
-    if (pid === curNode) $("#bBusy").textContent = "";
+// Only one 4K canvas at a time. A new choice during encoding queues the latest state.
+const shown = new Map(), pending = new Set();
+let refreshing = false;
+async function refresh() {
+  SELROOMS.forEach((pid) => pending.add(pid));
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    while (pending.size) {
+      const pid = pending.has(curNode) ? curNode : pending.values().next().value;
+      pending.delete(pid);
+      const layers = finishes(pid), key = JSON.stringify(layers);
+      if (key === (shown.get(pid) ?? "[]")) continue;
+      if (pid === curNode) $("#bBusy").textContent = "Updating the room…";
+      let nextUrl;
+      try {
+        const blob = layers.length ? await composite(pid, layers) : null;
+        if (key !== JSON.stringify(finishes(pid))) continue; // stale while loading
+        const previous = urls[pid];
+        nextUrl = blob ? URL.createObjectURL(blob) : null;
+        const panorama = nextUrl ?? `p/${pid}-4k.jpg`;
+        tour.updateNode({ id: pid, panorama });
+        shown.set(pid, key);
+        urls[pid] = nextUrl;
+        if (previous) URL.revokeObjectURL(previous);
+      } catch (error) {
+        if (nextUrl && nextUrl !== urls[pid]) URL.revokeObjectURL(nextUrl);
+        console.error("Could not update finishes for", pid, error);
+      } finally {
+        $("#bBusy").textContent = "";
+      }
+    }
+  } finally {
+    refreshing = false;
   }
 }
 const board = $("#board"), body = $("#bBody");
